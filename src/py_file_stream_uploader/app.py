@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -10,6 +12,8 @@ from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 from .core import detect_mime, mime_matches
+
+_HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class CreateUpload(BaseModel):
@@ -29,6 +33,30 @@ class UploadSession:
     received: int = 0
     chunks: int = 0
     complete: bool = False
+
+
+def _validate_filename(name: str) -> str:
+    if (
+        not name
+        or "\x00" in name
+        or "/" in name
+        or "\\" in name
+        or name in {".", ".."}
+        or ".." in Path(name).parts
+    ):
+        raise HTTPException(status_code=400, detail="invalid filename")
+    return name
+
+
+def _hash_file_and_head(path: Path, head_size: int = 4096) -> tuple[str, bytes]:
+    digest = hashlib.sha256()
+    head = bytearray()
+    with path.open("rb") as handle:
+        while chunk := handle.read(65536):
+            digest.update(chunk)
+            if len(head) < head_size:
+                head.extend(chunk[: head_size - len(head)])
+    return digest.hexdigest(), bytes(head)
 
 
 def create_app(upload_dir="uploads", max_bytes=10_000_000):
@@ -56,17 +84,18 @@ def create_app(upload_dir="uploads", max_bytes=10_000_000):
 
     @app.post("/uploads", status_code=201)
     async def create_upload(payload: CreateUpload):
+        filename = _validate_filename(payload.filename)
         if payload.size < 0 or payload.size > app.state.max_bytes:
             raise HTTPException(status_code=413, detail="file exceeds maximum size")
-        if len(payload.sha256) != 64:
+        if not _HEX64.fullmatch(payload.sha256):
             raise HTTPException(status_code=400, detail="sha256 must be 64 hex characters")
-        upload_id = hashlib.sha256(f"{payload.filename}:{payload.sha256}".encode()).hexdigest()[:16]
+        upload_id = hashlib.sha256(f"{filename}:{payload.sha256.lower()}".encode()).hexdigest()[:16]
         if upload_id in sessions:
             raise HTTPException(status_code=409, detail="upload already exists")
         path = root / f"{upload_id}.bin"
         path.write_bytes(b"")
         sessions[upload_id] = UploadSession(
-            payload.filename, payload.size, payload.sha256.lower(), payload.mime_type, path
+            filename, payload.size, payload.sha256.lower(), payload.mime_type, path
         )
         return public(sessions[upload_id])
 
@@ -85,12 +114,18 @@ def create_app(upload_dir="uploads", max_bytes=10_000_000):
         if session.complete:
             raise HTTPException(status_code=409, detail="upload already complete")
         written = 0
-        with session.path.open("ab") as handle:
-            async for chunk in request.stream():
-                written += len(chunk)
-                if session.received + written > session.expected_size:
-                    raise HTTPException(status_code=413, detail="chunk exceeds declared size")
-                handle.write(chunk)
+        prior_size = session.received
+        try:
+            with session.path.open("ab") as handle:
+                async for chunk in request.stream():
+                    written += len(chunk)
+                    if prior_size + written > session.expected_size:
+                        raise HTTPException(status_code=413, detail="chunk exceeds declared size")
+                    handle.write(chunk)
+        except Exception:
+            with session.path.open("r+b") as handle:
+                handle.truncate(prior_size)
+            raise
         session.received += written
         session.chunks += 1
         return public(session)
@@ -102,10 +137,10 @@ def create_app(upload_dir="uploads", max_bytes=10_000_000):
             raise HTTPException(status_code=404, detail="upload not found")
         if session.received != session.expected_size:
             raise HTTPException(status_code=400, detail="upload size mismatch")
-        digest = hashlib.sha256(session.path.read_bytes()).hexdigest()
-        if digest != session.expected_sha256:
+        digest, head = _hash_file_and_head(session.path)
+        if not hmac.compare_digest(digest, session.expected_sha256):
             raise HTTPException(status_code=400, detail="sha256 mismatch")
-        detected = detect_mime(session.path.read_bytes())
+        detected = detect_mime(head)
         if not mime_matches(session.mime_type, detected):
             raise HTTPException(
                 status_code=415,
